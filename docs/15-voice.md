@@ -83,7 +83,9 @@ links both.
 
 The microphone button records through the Web Audio API with a live
 level meter, downsamples to 16 kHz and encodes 16-bit WAV in the page, so
-the server never decodes a compressed container. The transcript lands in
+the server never decodes a compressed container. It stops by itself when
+the speaker pauses (loudness against a floor that follows the room's
+quietest level), or on the stop button. The transcript lands in
 the search box with its language, confidence and length; the user can
 correct it and search again, which is sent as a `voice_edited` text
 search. Impressions and playback events are posted as for typed search.

@@ -273,7 +273,7 @@ let inFlight = false;
 // load keeps the page where the browser put it.
 async function search(scrollToResults = true) {
   const query = $("q").value.trim().slice(0, MAX_QUERY);
-  if (!query) { if (!recorder.active) setStatus("Type something, or tap the microphone."); return; }
+  if (!query) { setStatus("Type something, or tap the microphone."); return; }
   if (inFlight) return; // a second tap while searching is not a second search
   inFlight = true;
   $("search").classList.add("busy");
@@ -312,7 +312,8 @@ $("q").addEventListener("change", () => {
   if (v && [...$("suggest").options].some((o) => o.value === v)) search();
 });
 
-$("search").addEventListener("submit", (event) => { event.preventDefault(); search(); });
+// While it is listening, the Search button reads "Stop & search" and does that.
+$("search").addEventListener("submit", (event) => { event.preventDefault(); if (recorder.active) finishRecording("tap"); else search(); });
 for (const id of ["language", "duration", "published", "noexplicit"]) {
   $(id).addEventListener("change", () => { if (state.queryId && $("q").value.trim()) search(); });
 }
@@ -322,6 +323,7 @@ for (const b of document.querySelectorAll(".example")) {
 document.addEventListener("keydown", (e) => {
   const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
   if (e.key === "/" && !typing) { e.preventDefault(); $("q").focus(); $("q").select(); }
+  if (e.key === "Escape" && recorder.active) { finishRecording("cancel"); return; }
   if (e.key === "Escape" && document.activeElement === $("q")) { $("q").value = ""; }
 });
 
@@ -392,7 +394,27 @@ if ("mediaSession" in navigator) {
 // transcript in the search box where it can be corrected and resent.
 
 const RECORD_RATE = 16000, MAX_RECORD_SECONDS = 29;
-const recorder = { active: false, stream: null, context: null, node: null, analyser: null, chunks: [], timer: 0, raf: 0 };
+// Recording ends by itself: after END_PAUSE_MS of quiet once something was
+// said, or after NO_SPEECH_MS in which nothing was.
+const END_PAUSE_MS = 1800, NO_SPEECH_MS = 10000, MIN_SPEECH_MS = 250;
+const recorder = { active: false, starting: false, stream: null, context: null, node: null, analyser: null, chunks: [], timer: 0, raf: 0,
+  startedAt: 0, lastFrame: 0, lastVoice: 0, speechMs: 0, floor: 0 };
+
+// The voice state drives the button's icon (microphone, stop, tick), the
+// Search button's label and the caption in place of the input.
+//   ""          idle: the microphone starts a recording
+//   "listening" recording: the stop square (or a pause) ends it
+//   "captured"  recorded and being transcribed: the tick, nothing to tap
+function setVoiceState(voice, caption = "") {
+  const box = $("search-box"), mic = $("mic");
+  if (voice) box.dataset.voice = voice; else delete box.dataset.voice;
+  const label = { listening: "Stop and search", captured: "Got it, transcribing" }[voice] || "Search by voice";
+  mic.setAttribute("aria-label", label); mic.title = label;
+  mic.setAttribute("aria-pressed", String(voice === "listening"));
+  mic.setAttribute("aria-disabled", String(voice === "captured"));
+  setCaption(caption);
+}
+function setCaption(text) { const c = $("voice-caption"); if (c.textContent !== text) c.textContent = text; }
 
 function downsample(chunks, fromRate) {
   const total = chunks.reduce((n, c) => n + c.length, 0);
@@ -431,6 +453,23 @@ function meterFrame() {
     for (let j = 0; j < step; j++) sum += data[i * step + j];
     bars[i].style.height = `${4 + Math.round((sum / step / 255) * 28)}px`;
   }
+
+  // Loudness against a floor that follows the quietest the room has been, so
+  // a noisy room does not count as speech.
+  const wave = new Uint8Array(recorder.analyser.fftSize);
+  recorder.analyser.getByteTimeDomainData(wave);
+  let squares = 0;
+  for (const v of wave) { const x = (v - 128) / 128; squares += x * x; }
+  const level = Math.sqrt(squares / wave.length), now = performance.now();
+  const elapsed = Math.min(now - recorder.lastFrame, 100);
+  recorder.lastFrame = now;
+  recorder.floor = recorder.floor ? Math.min(level, recorder.floor + (level - recorder.floor) * 0.002) : level;
+  if (level > Math.max(0.015, recorder.floor * 3)) { recorder.speechMs += elapsed; recorder.lastVoice = now; }
+  const spoke = recorder.speechMs >= MIN_SPEECH_MS;
+
+  if (spoke && now - recorder.lastVoice > END_PAUSE_MS) { finishRecording("pause"); return; }
+  if (!spoke && now - recorder.startedAt > NO_SPEECH_MS) { finishRecording("silence"); return; }
+  setCaption(spoke ? `Listening · ${clock((now - recorder.startedAt) / 1000)}` : "Speak now");
   recorder.raf = requestAnimationFrame(meterFrame);
 }
 
@@ -444,29 +483,46 @@ async function startRecording() {
   recorder.node.onaudioprocess = (e) => recorder.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
   source.connect(recorder.analyser); source.connect(recorder.node); recorder.node.connect(recorder.context.destination);
   recorder.active = true;
-  $("mic").setAttribute("aria-pressed", "true");
-  $("search-box").classList.add("listening");
-  setStatus("Listening · tap the microphone again to search");
-  recorder.timer = setTimeout(stopRecording, MAX_RECORD_SECONDS * 1000);
+  recorder.startedAt = recorder.lastFrame = recorder.lastVoice = performance.now();
+  recorder.speechMs = 0; recorder.floor = 0;
+  setVoiceState("listening", "Speak now");
+  setStatus("Listening · it stops when you pause, or tap stop to search now");
+  recorder.timer = setTimeout(() => finishRecording("limit"), MAX_RECORD_SECONDS * 1000);
   meterFrame();
 }
 
-async function stopRecording() {
+// how: "tap" (the stop button), "pause" (they stopped talking), "limit" (the
+// longest recording the API takes), "silence" (nothing was said), "cancel".
+async function stopRecording(how) {
+  if (!recorder.active) return;
   clearTimeout(recorder.timer); cancelAnimationFrame(recorder.raf);
   recorder.active = false;
-  $("mic").setAttribute("aria-pressed", "false");
-  $("search-box").classList.remove("listening");
   const rate = recorder.context.sampleRate;
   recorder.node.disconnect(); recorder.stream.getTracks().forEach((t) => t.stop()); await recorder.context.close();
   const samples = downsample(recorder.chunks, rate);
   recorder.chunks = [];
-  if (samples.length < RECORD_RATE / 4) { setStatus("Too short · keep the microphone open while you speak", true); return; }
-  await voiceSearch(wav(samples, RECORD_RATE), samples.length / RECORD_RATE);
+  if (how === "cancel") { setVoiceState(""); setStatus("Voice search cancelled"); return; }
+  if (how === "silence") { setVoiceState(""); setStatus("Did not hear anything · tap the microphone and try again", true); return; }
+  if (samples.length < RECORD_RATE / 4) { setVoiceState(""); setStatus("Too short · tap the microphone, say what you are looking for, then tap stop", true); return; }
+  setVoiceState("captured", "Got it · finding episodes");
+  try { await voiceSearch(wav(samples, RECORD_RATE), samples.length / RECORD_RATE); }
+  finally { setVoiceState(""); }
 }
 
+function voiceFailed(e) {
+  recorder.active = false;
+  setVoiceState("");
+  setStatus(`Microphone unavailable: ${e.message}`, true);
+}
+function finishRecording(how) { return stopRecording(how).catch(voiceFailed); }
+
+const CHECK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+
 async function voiceSearch(blob, seconds) {
+  inFlight = true;
+  $("search").classList.add("busy");
   skeletons();
-  setStatus(`Transcribing ${seconds.toFixed(1)} s`);
+  setStatus(`Got it · transcribing ${seconds.toFixed(1)} s`);
   const form = new FormData();
   form.append("audio", blob, "query.wav");
   form.append("session_id", sessionId());
@@ -484,26 +540,27 @@ async function voiceSearch(blob, seconds) {
     render(resp);
     const box = $("transcript");
     const kept = resp.retained ? "Recording kept." : resp.retention ? `Recording not kept: ${resp.retention}.` : "Recording deleted.";
-    box.replaceChildren("Heard ", el("q", {}, t.text),
+    const tick = el("span", { class: "heard-icon" });
+    tick.innerHTML = CHECK_ICON; // SVG needs its own namespace; markup is static
+    box.replaceChildren(tick, "Heard ", el("q", {}, t.text),
       el("span", { class: "confidence" }, [languageName(t.language), `${t.audio_seconds.toFixed(1)} s`, t.confidence != null ? `confidence ${t.confidence.toFixed(2)}` : ""].filter(Boolean).join(" · ")),
       el("br"), `Edit the text above and search again if that is not what you said. ${kept}`);
     box.hidden = false;
   } catch (e) {
     $("results").replaceChildren();
-    setStatus(`Voice search failed: ${e.message}`, true);
+    setStatus(`Voice search failed: ${friendly(e.message)}`, true);
+  } finally {
+    inFlight = false;
+    $("search").classList.remove("busy");
   }
 }
 
 $("mic").addEventListener("click", async () => {
+  if (recorder.active) { finishRecording("tap"); return; }
+  if (recorder.starting || inFlight) return; // already asking for the microphone, or a search is running
   if (!navigator.mediaDevices?.getUserMedia) { setStatus("This browser cannot record audio", true); return; }
-  try {
-    if (recorder.active) await stopRecording(); else await startRecording();
-  } catch (e) {
-    recorder.active = false;
-    $("mic").setAttribute("aria-pressed", "false");
-    $("search-box").classList.remove("listening");
-    setStatus(`Microphone unavailable: ${e.message}`, true);
-  }
+  recorder.starting = true;
+  try { await startRecording(); } catch (e) { voiceFailed(e); } finally { recorder.starting = false; }
 });
 
 // --- data controls ---------------------------------------------------------------------------------

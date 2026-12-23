@@ -29,10 +29,17 @@ font never shifts the layout; the system stack renders until it arrives.
   recordings). Typed filters are understood by the API; sent filters and
   parsed ones alike are echoed back as chips under *Understood as*, each
   removable, and removing one re-runs the search on the understood text.
-- **Voice:** tapping the microphone records with a live level meter in
-  place of the input; tapping again sends the recording. The transcript
-  is shown with language, length and confidence, editable in the input,
-  and whether the recording was kept.
+- **Voice:** one button with three icons. The microphone starts a
+  recording; while it listens the button shows a stop square, the Search
+  button reads *Stop & search*, and a live level meter with a caption
+  (*Speak now*, then *Listening* and the elapsed time) takes the place of
+  the input. Recording ends by itself after 1.8 s of quiet once something
+  was said, on either stop button, or at the 29 s limit; `Esc` cancels
+  it, and 10 s with nothing said ends it without a search. Once the
+  recording is captured the button shows a tick and the caption reads
+  *Got it* until the results land. The transcript is shown with a tick,
+  language, length and confidence, editable in the input, and whether the
+  recording was kept.
 - **Results:** numbered rows with artwork, title, show and publisher,
   duration, date, language and an explicit flag, the server's
   explanation, a play button, and *More like this*, which opens the five
